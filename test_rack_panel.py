@@ -96,6 +96,7 @@ k = rp.known(raw)
 assert k["host"] == {"NODE1", "VAULT"} and k["pool"] == {"NAS tank"}
 assert k["container"] == {"ADMIN ntfy", "APP app-db-1"}
 assert "ROUTER wan2" in k["port"] and k["pbs"] == {"PBS main"} and "Grafana" in k["service"]
+real_raw_state = rp.raw_state
 rp.raw_state = lambda: raw
 assert rp.detail({"kind": ["host"], "name": ['NODE1"} or vector(1) #'], "range": ["1h"]})[0] == 404
 assert rp.detail({"kind": ["evil"], "name": ["NODE1"]})[0] == 400
@@ -170,6 +171,32 @@ assert rp.build_topology(cmap, raw)["storage"] == [{"a": "NAS", "iface": "enp7s0
 # what a machine is for, from Cairn Map's nodes (Cairn IaC description)
 dm = {"nodes": {"a": {"name": "NAS", "attrs": {"description": "ZFS storage"}}, "b": {"name": "web", "attrs": {}}}}
 assert rp.description(dm, "nas") == "ZFS storage" and rp.description(dm, "WEB") == "" and rp.description(None, "x") == ""
+# 1.2.2: Prometheus down = last good rows for STALE_SECONDS, flagged; later the error again.
+def boom():
+    raise OSError("down")
+rp._cache.update(at=0.0, ok=0.0, raw=None)
+try:
+    real_raw_state(1000.0, boom)
+    raise SystemExit("first failure must raise")
+except OSError:
+    pass
+assert real_raw_state(1000.0, lambda: {"a": 1}) == {"a": 1} and rp.stale_age(1005.0) == 0
+assert real_raw_state(1030.0, boom) == {"a": 1} and rp.stale_age(1030.0) == 30    # served stale
+assert real_raw_state(1000.0 + rp.STALE_SECONDS, boom) == {"a": 1}
+try:
+    real_raw_state(1000.0 + rp.STALE_SECONDS + 20, boom)
+    raise SystemExit("too old must raise")
+except OSError:
+    pass
+# Exact bound: inside the retry window, data older than STALE_SECONDS is refused too.
+rp._cache.update(at=0.0, ok=0.0, raw=None)
+assert real_raw_state(2000.0, lambda: {"a": 1}) == {"a": 1}
+assert real_raw_state(2000.0 + rp.STALE_SECONDS, boom) == {"a": 1}    # failure at the bound: still served
+try:
+    real_raw_state(2000.0 + rp.STALE_SECONDS + 1, boom)               # 1 s later, inside CACHE_SECONDS
+    raise SystemExit("bound must hold inside the retry window")
+except RuntimeError:
+    pass
 # Lot 6: restart. KIOSK only, names from the live state, never a node or HAOS, secrets absent = 503.
 import tempfile  # noqa: E402
 rp.SECRETS = tempfile.mkdtemp()

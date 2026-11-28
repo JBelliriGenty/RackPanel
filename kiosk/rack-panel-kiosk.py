@@ -24,8 +24,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 UPSTREAM = os.environ.get("UPSTREAM", "http://127.0.0.1:3006").rstrip("/")
 LISTEN = os.environ.get("LISTEN", "127.0.0.1:3007")
 STATE_DIR = os.environ.get("STATE_DIR", "/var/lib/rack-panel-kiosk")
-# Wi-Fi interface for the Settings screen: WIFI_IF, else the first wireless one.
-WIFI = os.environ.get("WIFI_IF") or next((p.split("/")[4] for p in sorted(glob.glob("/sys/class/net/*/wireless"))), "")
+
+
+def wifi_if():
+    """Wi-Fi interface for the Settings screen: WIFI_IF, else the first wireless one (looked up at each read: it can appear after the agent starts)."""
+    return os.environ.get("WIFI_IF") or next((p.split("/")[4] for p in sorted(glob.glob("/sys/class/net/*/wireless"))), "")
+
+
 SETTINGS_FILE = os.path.join(STATE_DIR, "settings.json")
 PAGE_FILE = os.path.join(STATE_DIR, "page.html")
 ADMIN_FILE = os.path.join(STATE_DIR, "admin.json")
@@ -284,7 +289,7 @@ def parse_iw(text):
 
 def system():
     ip = run("ip", "-4", "-o", "addr", "show", "scope", "global")
-    wifi = parse_iw(run("iw", "dev", WIFI, "link"))
+    wifi = parse_iw(run("iw", "dev", wifi_if(), "link"))
     bat = (glob.glob("/sys/class/power_supply/BAT*") or [None])[0]
     ac = (glob.glob("/sys/class/power_supply/AC*/online") or [None])[0]
     return {

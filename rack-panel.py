@@ -22,9 +22,10 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 CACHE_SECONDS = 10
+STALE_SECONDS = 120  # Prometheus unreachable (e.g. a nightly backup freezes the Prometheus host): serve the last good data this long
 TOPOLOGY_SECONDS = 300  # Cairn Map is re-read every 5 min
 # Uptime Kuma probes that count as web services (the Services screen); the rest only feed the alerts.
 WEB_PROBES = ("http", "keyword", "json-query")
@@ -35,6 +36,13 @@ CT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # hot by design (a 10 GbE NIC sits at ~80 °C). Either would raise false alerts.
 HOST_TEMP = ('node_hwmon_temp_celsius < 110 and on (host_name, chip) node_hwmon_chip_names'
              '{chip_name=~"coretemp|k10temp|zenpower|cpu_thermal|nvme|drivetemp"}')
+# Apple Silicon (macmon, scraped by the host's agent): no hwmon there. Same series by another name; each
+# query below reads hwmon first and macmon for the hosts that have no hwmon.
+MAC_TEMP = "macmon_cpu_temp_celsius"
+MAC_FANS = 'label_replace(macmon_fan_speed_rpm > 0, "sensor", "$1", "fan", "(.*)")'
+# macOS fills its RAM with cache by design: the agent's "used" reads ~100 %. macmon's used/total
+# follows Activity Monitor; a host that has it replaces the generic reading.
+_MAC_MEM = "macmon_memory_ram_used_bytes"
 ARC_FREEABLE = "node_zfs_arc_size - node_zfs_arc_c_min"
 # Alert thresholds: defaults, overridable per request (?disk=85&temp=85...)
 # from the screen's settings, clamped to sane ranges.
@@ -74,14 +82,17 @@ def module_queries(o):
         q.update({
             "cpu": 'sum by (host_name)(rate(system_cpu_time_seconds_total{state!="idle"}[2m]))'
                    ' / sum by (host_name)(rate(system_cpu_time_seconds_total[2m]))',
-            "mem": 'sum by (host_name, state)(system_memory_usage_bytes{state=~"used|free|cached|buffered"})',
+            "mem": '(sum by (host_name, state)(system_memory_usage_bytes{state=~"used|free|cached|buffered"})'
+                   ' unless on (host_name) ' + _MAC_MEM + ')'
+                   ' or label_replace(max by (host_name)(' + _MAC_MEM + '), "state", "used", "", "")'
+                   ' or label_replace(max by (host_name)(macmon_memory_ram_total_bytes - ' + _MAC_MEM + '), "state", "free", "", "")',
             # ZFS ARC above its floor: counted as "used" by the OS but handed back on demand.
             "arc": "max by (host_name)(clamp_min(" + ARC_FREEABLE + ", 0))",
             "seen": 'count by (host_name)(max_over_time(system_memory_usage_bytes{state="used"}[1d]))',
             "up": 'count by (host_name)(system_memory_usage_bytes{state="used"})',
             "fs": 'sum by (host_name, mountpoint, device, type, state)(system_filesystem_usage_bytes)',
-            "temp": "max by (host_name)(" + HOST_TEMP + ")",
-            "fans": "node_hwmon_fan_rpm > 0",  # empty headers read 0
+            "temp": "max by (host_name)(" + HOST_TEMP + ") or max by (host_name)(" + MAC_TEMP + ")",
+            "fans": "node_hwmon_fan_rpm > 0 or " + MAC_FANS,  # empty headers read 0
             # Host traffic (bytes/s) by direction, without loopback, bridges and container/VM interfaces.
             "net": 'sum by (host_name, direction)(rate(system_network_io_bytes_total'
                    '{device!~"lo|veth.*|docker.*|br-.*|fw.*|tap.*|vmbr.*"}[2m]))',
@@ -150,21 +161,24 @@ DETAIL = {
         "charts": [
             ("cpu", "CPU", "pct", 'sum(rate(system_cpu_time_seconds_total{host_name=$n, state!="idle"}[$w]))'
              ' / sum(rate(system_cpu_time_seconds_total{host_name=$n}[$w]))', None),
-            ("mem", "RAM", "pct", '(sum(system_memory_usage_bytes{host_name=$n, state="used"})'
+            ("mem", "RAM", "pct", '(((sum(system_memory_usage_bytes{host_name=$n, state="used"})'
              ' - (sum(clamp_min(node_zfs_arc_size{host_name=$n} - node_zfs_arc_c_min{host_name=$n}, 0)) or vector(0)))'
-             ' / sum(system_memory_usage_bytes{host_name=$n, state=~"used|free|cached|buffered"})', None),
+             ' / sum(system_memory_usage_bytes{host_name=$n, state=~"used|free|cached|buffered"}))'
+             ' unless on () max(' + _MAC_MEM + '{host_name=$n}))'
+             ' or (max(' + _MAC_MEM + '{host_name=$n}) / max(macmon_memory_ram_total_bytes{host_name=$n}))', None),
             ("load", "Load", "num", '{__name__=~"system_cpu_load_average_(1m|5m|15m)", host_name=$n}', "__name__"),
             ("net", "Network", "bps", 'sum by (direction)(rate(system_network_io_bytes_total{host_name=$n, '
              + _NET_SKIP + '}[$w])) * 8', "direction"),
             ("disk", "Disk I/O", "Bps", 'sum by (direction)(rate(system_disk_io_bytes_total{host_name=$n, '
              'device!~"dm-.*|loop.*|zd.*|nbd.*"}[$w]))', "direction"),
-            ("temp", "Temperature", "c", "max(" + HOST_TEMP.replace("celsius <", "celsius{host_name=$n} <") + ")", None),
+            ("temp", "Temperature", "c", "max(" + HOST_TEMP.replace("celsius <", "celsius{host_name=$n} <") + ") or max(" + MAC_TEMP + "{host_name=$n})", None),
             # One line per fan the host exposes; empty headers (0 rpm) are left out.
-            ("fans", "Fans", "rpm", "node_hwmon_fan_rpm{host_name=$n} > 0", "sensor"),
+            ("fans", "Fans", "rpm", "node_hwmon_fan_rpm{host_name=$n} > 0 or " + MAC_FANS.replace("macmon_fan_speed_rpm", "macmon_fan_speed_rpm{host_name=$n}").replace("$1", "$$1"), "sensor"),
         ],
         "facts": [
             ("Cores", "count", "sum(system_cpu_logical_count{host_name=$n})"),
-            ("Total RAM", "bytes", 'sum(system_memory_usage_bytes{host_name=$n, state=~"used|free|cached|buffered"})'),
+            ("Total RAM", "bytes", 'max(macmon_memory_ram_total_bytes{host_name=$n})'
+                         ' or sum(system_memory_usage_bytes{host_name=$n, state=~"used|free|cached|buffered"})'),
             ("Processes", "count", "sum(system_processes_count{host_name=$n})"),
         ],
         "bars": ("Mount points", "pct", "mountpoint",
@@ -589,16 +603,30 @@ def cairn_map():
 
 
 _lock = threading.Lock()
-_cache = {"at": 0.0, "raw": None}
+_cache = {"at": 0.0, "ok": 0.0, "raw": None}
 _detail = {}  # (kind, name, range) -> (at, body)
 
 
-def raw_state():
+def raw_state(now=None, get=None):
+    """Last Prometheus rows; if it fails, the last good ones for STALE_SECONDS, else the error."""
     with _lock:
-        if time.time() - _cache["at"] > CACHE_SECONDS:
-            _cache["raw"] = fetch(prom)
-            _cache["at"] = time.time()
+        now = now or time.time()
+        if now - _cache["at"] > CACHE_SECONDS:
+            try:
+                _cache["raw"], _cache["ok"] = (get or (lambda: fetch(prom)))(), now
+            except Exception:
+                if _cache["raw"] is None or now - _cache["ok"] > STALE_SECONDS:
+                    raise
+            _cache["at"] = now  # a failure also waits CACHE_SECONDS before the next try
+        if _cache["raw"] is not None and now - _cache["ok"] > STALE_SECONDS:  # exact bound, every call
+            raise RuntimeError(f"Prometheus has not answered for {int(now - _cache['ok'])} s")
         return _cache["raw"]
+
+
+def stale_age(now=None):
+    """Seconds since the last good fetch when the cache is older than usual, else 0."""
+    age = (now or time.time()) - _cache["ok"]
+    return int(age) if _cache["raw"] is not None and age > 2 * CACHE_SECONDS else 0
 
 
 def description(cmap, name):
@@ -735,8 +763,12 @@ class Handler(BaseHTTPRequestHandler):
                     code, body = detail(qs)
                 elif url.path == "/api/topology":
                     code, body = 200, build_topology(cairn_map(), raw_state())
+                    if stale_age():
+                        body["stale"], body["stale_s"] = True, stale_age()
                 else:
                     code, body = 200, build_state(raw_state(), time.time(), limits_from(qs))
+                    if stale_age():
+                        body["stale"], body["stale_s"] = True, stale_age()
             except Exception as exc:  # Prometheus down: tell the page, keep serving
                 code, body = 502, {"error": str(exc)}
             return self.reply(code, json.dumps(body).encode(), "application/json")

@@ -26,6 +26,18 @@ assert not ag.in_night(5, 6, 6)                              # empty window
 iw = "Connected to 50:1a:c5:00:00:01 (on wlp1s0)\n\tSSID: LabWifi\n\tsignal: -62 dBm\n\tbss flags:\n\tdtim period: 3\n"
 assert ag.parse_iw(iw)["SSID"] == "LabWifi" and ag.parse_iw(iw)["signal"] == "-62 dBm"  # bare "key:" line ok
 
+# 1.2.2: the Wi-Fi interface is looked up at each read; WIFI_IF wins.
+os.environ.pop("WIFI_IF", None)
+real_glob = ag.glob.glob
+ag.glob.glob = lambda p: []
+assert ag.wifi_if() == ""
+ag.glob.glob = lambda p: ["/sys/class/net/wlp1s0/wireless"] if "net" in p else []   # appears after start
+assert ag.wifi_if() == "wlp1s0"
+os.environ["WIFI_IF"] = "wlan9"
+assert ag.wifi_if() == "wlan9"
+del os.environ["WIFI_IF"]
+ag.glob.glob = real_glob
+
 saved = ag.agent.save({"night": True})                       # persisted to STATE_DIR
 assert ag.Agent().settings["night"] is True and saved["night"] is True
 # Relay: rack-panel's read API only.

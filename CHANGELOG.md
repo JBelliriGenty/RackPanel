@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.3.0 (2026-11-28)
+
+- Apple Silicon hosts (a Mac Studio running `macmon serve`, scraped by the
+  host's agent): the temperature and the fans come from `macmon_*` series
+  when the host has no hwmon, in the Nodes screen, the alerts and the host
+  detail. A host with hwmon is read as before.
+- macOS fills its RAM with cache, so the agent's "used" reads about 100 %.
+  A host that exposes `macmon_memory_ram_used_bytes` shows used/total from
+  macmon (Activity Monitor's figure) instead, and so does its total RAM in
+  the host detail.
+
+## 1.2.2 (2026-11-25)
+
+- Kiosk agent: the Wi-Fi interface is looked up at each read, not once at
+  start. An agent that started before `wlp1s0` appeared showed no SSID and
+  no signal. `WIFI_IF` still wins.
+- Server: when Prometheus does not answer (the nightly backup freezes it
+  for about 19 s), `/api/state` serves the last good data for 120 s
+  (`STALE_SECONDS`), with `stale: true` and `stale_s` (its age). After that
+  it returns the 502 error as before.
+  The 120 s bound is tested at each call, so it holds to the second.
+  `/api/topology` carries the same `stale` and `stale_s` flags.
+
 ## 1.2.1 (2026-11-19)
 
 - Host temperature: read from CPU and disk drivers only (`coretemp`,
